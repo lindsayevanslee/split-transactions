@@ -11,12 +11,18 @@
  *   - overrides are reconciled with their dependents' ranges and checked with
  *     the same command CI runs before the PR is opened, so the PR does not
  *     fail its own override-range check (PR #71: fast-xml-parser 5.12.0 wants
- *     fast-xml-builder ^1.3.1, but the older 1.1.7 override was left behind).
+ *     fast-xml-builder ^1.3.1, but the older 1.1.7 override was left behind),
+ *   - a direct dependency bumped by the reconcile step (2026-12-02:
+ *     react-router-dom, so the patched react-router fits) is spelled out in
+ *     the PR body, so a human reviews it before merging.
  */
 import { describe, it, expect } from "vitest";
-import { readFileSync } from "fs";
-import { resolve } from "path";
+import { execFileSync } from "child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join, resolve } from "path";
 import { parseArgs } from "./check-override-ranges.js";
+import { reconcileOverrides } from "./reconcile-overrides.js";
 
 const WORKFLOW = readFileSync(
   resolve(process.cwd(), ".github/workflows/security-audit.yml"),
@@ -177,6 +183,148 @@ describe("security-audit workflow", () => {
       // The reconcile script writes these files, so the body reads what it wrote.
       expect(WORKFLOW).toContain("reconcile-overrides.js --allow @grpc/grpc-js . > /tmp/root-reconcile.json");
       expect(WORKFLOW).toContain("reconcile-overrides.js --allow @grpc/grpc-js functions > /tmp/functions-reconcile.json");
+    });
+
+    it("adds no install step of its own for a bumped direct dependency", () => {
+      // The reconcile step only edits package.json; the lockfile is brought in
+      // line by the existing --package-lock-only --ignore-scripts regeneration.
+      const installs = [...npmCommandLines("ci"), ...npmCommandLines("install")];
+      expect(installs).toHaveLength(6);
+      for (const l of installs.filter((l) => /npm install\b/.test(l))) {
+        expect(l).toContain("--package-lock-only");
+        expect(l).toContain("--ignore-scripts");
+      }
+    });
+  });
+
+  describe("PR description", () => {
+    /**
+     * Runs the "Build PR description" step's script with bash, the way Actions
+     * does, against summary files in a temp dir instead of /tmp, and returns
+     * the PR body it writes to $GITHUB_OUTPUT.
+     */
+    function buildBody({ root, functions, rootReconcile, functionsReconcile, checkExit = "0", checkOutput = "" }) {
+      const start = lines.findIndex((l) => l.trim() === "- name: Build PR description");
+      const runAt = lines.findIndex((l, i) => i > start && l.trim() === "run: |");
+      const indent = lines[runAt].indexOf("run:") + 2;
+      const script = [];
+      for (const l of lines.slice(runAt + 1)) {
+        if (l.trim() !== "" && l.length - l.trimStart().length < indent) break;
+        script.push(l.slice(indent));
+      }
+      expect(script.join("\n")).not.toContain("${{"); // nothing for Actions to substitute
+
+      const dir = mkdtempSync(join(tmpdir(), "pr-body-test-"));
+      try {
+        const empty = { added: [], bumped: [], skipped: [] };
+        const emptyRec = { bumped: [], directBumped: [], unresolved: [] };
+        const files = {
+          "root-summary.json": JSON.stringify(root ?? empty),
+          "functions-summary.json": JSON.stringify(functions ?? empty),
+          "root-reconcile.json": JSON.stringify(rootReconcile ?? emptyRec),
+          "functions-reconcile.json": JSON.stringify(functionsReconcile ?? emptyRec),
+          "override-check.txt": checkOutput,
+          "root-signatures.txt": "audited 300 packages in 2s\n\n300 packages have verified registry signatures\n",
+          "functions-signatures.txt": "audited 200 packages in 1s\n\n200 packages have verified registry signatures\n",
+        };
+        for (const [name, content] of Object.entries(files)) writeFileSync(join(dir, name), content);
+        const scriptFile = join(dir, "step.sh");
+        writeFileSync(scriptFile, script.join("\n").replaceAll("/tmp/", dir + "/"));
+        const output = join(dir, "github-output");
+        writeFileSync(output, "");
+        execFileSync("bash", ["--noprofile", "--norc", "-eo", "pipefail", scriptFile], {
+          cwd: process.cwd(),
+          stdio: ["ignore", "pipe", "pipe"],
+          env: { ...process.env, GITHUB_OUTPUT: output, OVERRIDE_CHECK_EXIT: checkExit },
+        });
+        const written = readFileSync(output, "utf8");
+        expect(written.startsWith("body<<EOF\n")).toBe(true);
+        expect(written.endsWith("\nEOF\n")).toBe(true);
+        return written.slice("body<<EOF\n".length, -"\nEOF\n".length);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    const lock = (packages) => ({ lockfileVersion: 3, packages: { "": {}, ...packages } });
+    const ADVISORY = "https://github.com/advisories/GHSA-2rq8-3rm6-2w8f";
+    const VERSIONS = ["7.18.2", "7.18.3", "7.18.4", "7.18.5"];
+
+    /** The reconcile summary for the 2026-12-02 react-router case, from the real function. */
+    function reactRouterReconcile(domVersions = VERSIONS) {
+      const { bumped, directBumped, unresolved } = reconcileOverrides(
+        { dependencies: { "react-router-dom": "7.18.2" }, overrides: { "react-router@^7": "7.18.5" } },
+        lock({
+          "node_modules/react-router-dom": { version: "7.18.2", dependencies: { "react-router": "7.18.2" } },
+          "node_modules/react-router": { version: "7.18.5" },
+        }),
+        {
+          versionsFor: (name) => (name === "react-router-dom" ? domVersions : VERSIONS),
+          manifestFor: (_name, v) => ({ version: v, dependencies: { "react-router": v } }),
+        }
+      );
+      return { bumped, directBumped, unresolved };
+    }
+    const reactRouterAdded = {
+      added: [{ name: "react-router@^7", severity: "high", version: "7.18.5", url: ADVISORY }],
+      bumped: [],
+      skipped: [],
+    };
+
+    it("states which direct dependency the reconcile step bumped, why, and that the override is gone", () => {
+      const rootReconcile = reactRouterReconcile();
+      expect(rootReconcile.directBumped).toHaveLength(1);
+      const body = buildBody({ root: reactRouterAdded, rootReconcile });
+
+      expect(body).toContain("### Root project — direct dependencies bumped so a patched dependency fits");
+      expect(body).toContain(
+        "- **react-router-dom** `7.18.2` → `7.18.5` in dependencies (a direct dependency, bumped for what it depends on):" +
+          ' react-router-dom@7.18.2 requires react-router "7.18.2", which excludes the patched react-router@7.18.5;' +
+          ' react-router-dom@7.18.5 requires "7.18.5". The `react-router@^7` override was removed'
+      );
+      // The advisory is still linked, and the override it lists is marked as not in the PR.
+      expect(body).toContain(
+        `- **react-router@^7** → \`7.18.5\` (high) — [advisory](${ADVISORY})` +
+          " — not in this PR: replaced by the direct dependency bump listed below"
+      );
+      expect(body).not.toContain("needing manual reconciliation");
+      expect(body).not.toContain("Functions project — direct dependencies bumped");
+      expect(body).toContain("Passed: every override satisfies its dependents' declared ranges");
+      expect(body).toContain("Please review the overrides, any direct dependency bumps and the lockfile changes");
+    });
+
+    it("still lists the override as needing manual reconciliation when no version of the dependent fits", () => {
+      const rootReconcile = reactRouterReconcile(["7.18.2", "7.18.3", "7.18.4"]);
+      const checkOutput =
+        ".: 1 override mismatch(es):\n" +
+        '  - react-router@7.18.5 does not satisfy react-router-dom@7.18.2 dependencies "7.18.2"\n';
+      const body = buildBody({ root: reactRouterAdded, rootReconcile, checkExit: "1", checkOutput });
+
+      expect(body).not.toContain("direct dependencies bumped so a patched dependency fits");
+      expect(body).not.toContain("not in this PR");
+      expect(body).toContain("### Root project — overrides needing manual reconciliation");
+      expect(body).toContain("- **react-router@^7** `7.18.5`: no published version in ^7.18.5 satisfies");
+      expect(body).toContain("**Failed** — CI will fail on this PR");
+      expect(body).toContain('react-router@7.18.5 does not satisfy react-router-dom@7.18.2 dependencies "7.18.2"');
+    });
+
+    it("keeps the existing sections for a run with no direct dependency bump", () => {
+      const body = buildBody({
+        functions: {
+          added: [{ name: "fast-xml-parser", severity: "high", version: "5.12.0", url: "https://example/a" }],
+          bumped: [{ name: "firebase-admin", severity: "low", version: "14.5.1", section: "dependencies", url: "https://example/b" }],
+          skipped: [],
+        },
+        // A summary written before directBumped existed must still render.
+        functionsReconcile: {
+          bumped: [{ name: "fast-xml-builder", from: "1.1.7", to: "1.3.1", dependents: ['fast-xml-parser@5.12.0 dependencies "^1.3.1"'] }],
+          unresolved: [],
+        },
+      });
+      expect(body).toContain("### Functions project — direct dependencies bumped\n- **firebase-admin** → `14.5.1` in dependencies (low)");
+      expect(body).toContain("### Functions project — overrides added\n- **fast-xml-parser** → `5.12.0` (high) — [advisory](https://example/a)\n");
+      expect(body).toContain("### Functions project — overrides reconciled with dependents\n- **fast-xml-builder** `1.1.7` → `1.3.1`");
+      expect(body).toContain("**Root project:** ");
     });
   });
 });

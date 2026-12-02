@@ -27,7 +27,7 @@ import { join } from "path";
 import { pathToFileURL } from "url";
 import semver from "semver";
 
-const DEP_FIELDS = ["dependencies", "optionalDependencies", "peerDependencies"];
+export const DEP_FIELDS = ["dependencies", "optionalDependencies", "peerDependencies"];
 
 /**
  * Collects the package names an `overrides` object targets. Handles both the
